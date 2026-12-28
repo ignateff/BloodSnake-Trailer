@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Install the pinned Bloodshot engine into .bloodshot/ and prepare the film links.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ENGINE="$ROOT/.bloodshot"
+REPO_URL="${BLOODSHOT_REPO:-https://github.com/anomalyco/bloodshot.git}"
+REF="${BLOODSHOT_REF:-v0.1.1}"
+
+if [[ ! -d "$ENGINE/.git" ]]; then
+  echo "Cloning Bloodshot ${REF} from ${REPO_URL} into .bloodshot/ ..."
+  rm -rf "$ENGINE"
+  git clone --branch "$REF" --single-branch "$REPO_URL" "$ENGINE"
+else
+  echo "Using existing Bloodshot checkout in .bloodshot/ ..."
+fi
+
+echo "Installing the pinned Blood toolchain and workspace packages (Bloodshot setup) ..."
+(cd "$ENGINE" && ./scripts/bloodshot setup)
+
+mkdir -p "$ENGINE/src/examples/flagship" "$ENGINE/target"
+
+# Copy only the films from this project into the engine checkout. The wrapper
+# refreshes these copies before every command, so edit the files in this repo.
+for film in "$ROOT"/src/examples/flagship/bloodsnake_*.blood; do
+  cp "$film" "$ENGINE/src/examples/flagship/$(basename "$film")"
+done
+
+# `target/` in this repo points at the engine's build and render output folder.
+if [[ -L "$ROOT/target" || ! -e "$ROOT/target" ]]; then
+  ln -sfn .bloodshot/target "$ROOT/target"
+else
+  echo "Note: $ROOT/target already exists as a regular file/directory; leaving it alone." >&2
+fi
+
+echo
+echo "Environment is ready."
+echo "Next steps:"
+echo "  ./scripts/film list"
+echo "  ./scripts/film verify bloodsnake_trailer_3d"
+echo "  ./scripts/film render bloodsnake_trailer_3d target/bloodsnake-trailer-3d.mp4 --backend ffmpeg"

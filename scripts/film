@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run a Bloodshot command against this project's films.
+# Example: ./scripts/film verify bloodsnake_trailer_3d
+#          ./scripts/film render bloodsnake_trailer_3d target/bloodsnake-trailer-3d.mp4 --backend ffmpeg
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ENGINE="$ROOT/.bloodshot"
+
+if [[ ! -x "$ENGINE/scripts/bloodshot" ]]; then
+  echo "Bloodshot is not installed yet. Run ./scripts/setup first." >&2
+  exit 1
+fi
+
+mkdir -p "$ENGINE/src/examples/flagship" "$ENGINE/target"
+
+# Keep the engine checkout in sync with the film sources stored in this repo.
+for film in "$ROOT"/src/examples/flagship/bloodsnake_*.blood; do
+  cp "$film" "$ENGINE/src/examples/flagship/$(basename "$film")"
+done
+
+if [[ -L "$ROOT/target" || ! -e "$ROOT/target" ]]; then
+  ln -sfn .bloodshot/target "$ROOT/target"
+fi
+
+cd "$ENGINE"
+exec ./scripts/bloodshot "$@"

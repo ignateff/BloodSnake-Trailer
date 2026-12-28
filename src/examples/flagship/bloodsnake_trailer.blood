@@ -1,0 +1,629 @@
+/// BloodSnake Trailer. A retro CGA pixel-grid snake short that grows into the title and final card.
+/// Stage coordinates: 960 x 540 points. Silent, deterministic, built only from Bloodshot primitives.
+namespace bloodshot.bloodsnake_trailer
+
+// CGA palette 1, high intensity.
+priv const BLACK: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+priv const CYAN: ui.Color = ui.Color.srgb(85u8, 255u8, 255u8, 1.0)
+priv const MAGENTA: ui.Color = ui.Color.srgb(255u8, 85u8, 255u8, 1.0)
+priv const WHITE: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+
+// 22 x 12 cell board, 32 pt cells, top-left at (128, 92).
+priv const GX: f32 = 128.0
+priv const GY: f32 = 92.0
+priv const CELL: f32 = 32.0
+priv const COLS: u64 = 22u64
+priv const ROWS: u64 = 12u64
+priv const GW: f32 = 704.0
+priv const GH: f32 = 384.0
+
+// Timeline in nanoseconds.
+priv const T_START: u64 = 700_000_000
+priv const TICK_NS: u64 = 130_000_000
+priv const MOVE_NS: u64 = 90_000_000
+priv const GROW_NS: u64 = 200_000_000
+priv const PICK1_NS: u64 = 3_260_000_000
+priv const PICK2_NS: u64 = 5_730_000_000
+priv const PICK3_NS: u64 = 7_420_000_000
+priv const T_EXIT: u64 = 9_000_000_000
+priv const T_TITLE: u64 = 9_850_000_000
+priv const T_RULE: u64 = 10_900_000_000
+priv const T_CARD: u64 = 12_000_000_000
+priv const DURATION_NS: u64 = 15_000_000_000
+
+// Chiptune clock: 16th = 0.13 s, matching the snake's cell tick, 4 bars = 8.32 s.
+priv const MUSIC_BPM: f64 = 115.38461538461539
+priv const MUSIC_NS: u64 = 8_320_000_000
+priv const MUSIC_PLAY_NS: u64 = 8_300_000_000
+priv const TITLE_STING_NS: u64 = 1_560_000_000
+priv const FINAL_STING_NS: u64 = 1_300_000_000
+priv const TITLE_S: f64 = 9.85
+
+// Snake route in cell coordinates (col, row), starting off-frame left.
+priv const PATH_LEN: u64 = 11u64
+priv const PATH_COLS: [f32; 11] = [-10.0, -4.0, 6.0, 6.0, 12.0, 12.0, 18.0, 18.0, 21.0, 21.0, 15.0]
+priv const PATH_ROWS: [f32; 11] = [5.0, 5.0, 5.0, 1.0, 1.0, 8.0, 8.0, 2.0, 2.0, 10.0, 10.0]
+priv const PATH_END_S: f32 = 62.0
+priv const HEAD_BASE_LEN: f32 = 5.0
+priv const MAX_SEGMENTS: u64 = 8u64
+
+priv const ITEM_COLS: [f32; 3] = [6.0, 18.0, 21.0]
+priv const ITEM_ROWS: [f32; 3] = [1.0, 8.0, 6.0]
+priv const ITEM_ARCS: [f32; 3] = [20.0, 39.0, 52.0]
+priv const ITEM_TIMES: [u64; 3] = [PICK1_NS, PICK2_NS, PICK3_NS]
+priv const ITEM_IN: [u64; 3] = [1_350_000_000, 2_100_000_000, 2_900_000_000]
+
+// Final-card title geometry: 5 x 7 pixel glyphs, 12 pt cells.
+priv const PIX: f32 = 12.0
+priv const TITLE_X: f32 = 126.0
+priv const TITLE_Y: f32 = 162.0
+priv const TITLE_CX: f32 = 480.0
+priv const TITLE_CY: f32 = 204.0
+priv const WORD: str = "BLOODSNAKE"
+
+@derive(Copy)
+priv struct Settings {
+    grid_gain: f32
+    shadow_px: f32
+}
+
+priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let grid = params.float(bloodshot.FloatParam {
+        name: "grid_alpha", domain: .Look, initial: 1.0, min: 0.2, max: 1.0
+        help: "Opacity multiplier for the gameplay grid"
+    })?
+    let shadow = params.float(bloodshot.FloatParam {
+        name: "shadow_px", domain: .Look, initial: 10.0, min: 0.0, max: 12.0
+        help: "Hard pixel offset of the title drop shadow"
+    })?
+    Settings { grid_gain: grid.to_f32(), shadow_px: shadow.to_f32() }
+}
+
+priv fn cell_center(col: f32, row: f32) -> (f32, f32) {
+    (GX + (col + 0.5) * CELL, GY + (row + 0.5) * CELL)
+}
+
+/// Head arc position in cells along the route at film time `t`.
+priv fn snake_arc(t: u64) -> f32 {
+    if t <= T_START { return 0.0 }
+    let dt = t - T_START
+    let ticks = dt / TICK_NS
+    let rem = dt % TICK_NS
+    let u: f32 = if rem >= MOVE_NS {
+        1.0
+    } else {
+        bloodshot.ease_at(bloodshot.Ease.QuadOut, rem.to_f32() / MOVE_NS.to_f32())
+    }
+    let s = ticks.to_f32() + u
+    if s > PATH_END_S { PATH_END_S } else { s }
+}
+
+/// Point in points at arc length `s` cells along the polyline route.
+priv fn route_point(s: f32) -> (f32, f32) {
+    let acc: f32 = 0.0
+    for i in 0..(PATH_LEN - 1u64) {
+        let c0 = PATH_COLS[i]
+        let r0 = PATH_ROWS[i]
+        let c1 = PATH_COLS[i + 1u64]
+        let r1 = PATH_ROWS[i + 1u64]
+        let len = (c1 - c0).abs() + (r1 - r0).abs()
+        if s <= acc + len {
+            let u: f32 = if len > 0.0 { (s - acc) / len } else { 1.0 }
+            let c = c0 + (c1 - c0) * u
+            let rr = r0 + (r1 - r0) * u
+            return cell_center(c, rr)
+        }
+        acc = acc + len
+    }
+    cell_center(PATH_COLS[PATH_LEN - 1u64], PATH_ROWS[PATH_LEN - 1u64])
+}
+
+priv fn route_heading(s: f32) -> (f32, f32) {
+    let (x0, y0) = route_point(s + 0.4)
+    let (x1, y1) = route_point(s - 0.4)
+    let dx = x0 - x1
+    let dy = y0 - y1
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len > 0.0001 { (dx / len, dy / len) } else { (1.0, 0.0) }
+}
+
+/// Fade-out multiplier `1 -> 0` over `[start, start + dur]`.
+priv fn vanish(t: u64, start: u64, dur: u64) -> f32 {
+    1.0 - bloodshot.ease_window(t, start, dur)
+}
+
+priv fn fade_in(t: u64, start: u64, dur: u64) -> f32 {
+    bloodshot.ease_window(t, start, dur)
+}
+
+priv fn score_at(t: u64) -> u64 {
+    let score: u64 = 0u64
+    for i in 0..3u64 {
+        if t >= ITEM_TIMES[i] { score = score + 1u64 }
+    }
+    score
+}
+
+/// 5 x 7 pixel glyph bits for the title letters, row-major 5-bit rows (bit 4 is the left column).
+priv fn pixel_glyph(ch: u8) -> u64 {
+    if ch == 'B' { return 0x7a31f463eu64 }
+    if ch == 'L' { return 0x7e1084210u64 }
+    if ch == 'O' { return 0x3a318c62eu64 }
+    if ch == 'D' { return 0x7a318c63eu64 }
+    if ch == 'S' { return 0x78217420fu64 }
+    if ch == 'N' { return 0x46319d731u64 }
+    if ch == 'A' { return 0x4631fc62eu64 }
+    if ch == 'K' { return 0x4654c5251u64 }
+    if ch == 'E' { return 0x7e10f421fu64 }
+    0u64
+}
+
+/// Draws "BLOODSNAKE" as merged horizontal pixel runs at 12 pt cells.
+priv fn pixel_word(mut v: ui.View<bloodshot.PreviewMsg>, ink: ui.Color) {
+    for gi in 0..10u64 {
+        let bits = pixel_glyph(WORD.byte(gi))
+        let base_x = TITLE_X + gi.to_f32() * 6.0 * PIX
+        for row in 0..7u64 {
+            let run_col: u64 = 0u64
+            let run_len: u64 = 0u64
+            for col in 0..6u64 {
+                let on = col < 5u64 && ((bits >> (row * 5u64 + (4u64 - col))) & 1u64) != 0u64
+                if on {
+                    if run_len == 0u64 { run_col = col }
+                    run_len = run_len + 1u64
+                } else if run_len > 0u64 {
+                    let r = ui.Rect.new(
+                        base_x + run_col.to_f32() * PIX,
+                        TITLE_Y + row.to_f32() * PIX,
+                        run_len.to_f32() * PIX,
+                        PIX
+                    )
+                    let _ = bloodshot.draw_panel_spec(mut v, "tw_${gi}_${row}_${col}", r, bloodshot.PanelSpec { fill: ink })
+                    run_len = 0u64
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_grid(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    t: u64,
+    gain: f32
+) {
+    // Border frames the board.
+    let border_a = 0.85 * gain * (0.20 + 0.80 * fade_in(t, 0u64, 350_000_000)) * vanish(t, 9_150_000_000, 500_000_000)
+    if border_a > 0.004 {
+        let c = bloodshot.with_alpha(CYAN, border_a)
+        let _ = bloodshot.draw_panel_spec(mut v, "gb_t", ui.Rect.new(GX - 1.0, GY - 1.0, GW + 2.0, 2.0), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "gb_b", ui.Rect.new(GX - 1.0, GY + GH - 1.0, GW + 2.0, 2.0), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "gb_l", ui.Rect.new(GX - 1.0, GY - 1.0, 2.0, GH + 2.0), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "gb_r", ui.Rect.new(GX + GW - 1.0, GY - 1.0, 2.0, GH + 2.0), bloodshot.PanelSpec { fill: c })
+    }
+    let base_a = 0.42 * gain
+    for i in 1..COLS {
+        let d_in = 150_000_000 + i * 35_000_000
+        let d_out = 9_000_000_000 + (i + 6u64) * 12_000_000
+        let a = base_a * fade_in(t, d_in, 320_000_000) * vanish(t, d_out, 350_000_000)
+        if a > 0.004 {
+            let _ = bloodshot.draw_panel_spec(mut v, "gv_$i", ui.Rect.new(GX + i.to_f32() * CELL, GY, 1.0, GH), bloodshot.PanelSpec { fill: bloodshot.with_alpha(MAGENTA, a) })
+        }
+    }
+    for j in 1..ROWS {
+        let d_in = 220_000_000 + j * 35_000_000
+        let d_out = 9_000_000_000 + (j + 6u64) * 12_000_000
+        let a = base_a * fade_in(t, d_in, 320_000_000) * vanish(t, d_out, 350_000_000)
+        if a > 0.004 {
+            let _ = bloodshot.draw_panel_spec(mut v, "gh_$j", ui.Rect.new(GX, GY + j.to_f32() * CELL, GW, 1.0), bloodshot.PanelSpec { fill: bloodshot.with_alpha(MAGENTA, a) })
+        }
+    }
+}
+
+priv fn draw_hud(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    t: u64
+) {
+    let a = fade_in(t, 750_000_000, 400_000_000) * vanish(t, 9_000_000_000, 400_000_000)
+    if a <= 0.004 { return }
+    let ink_c = bloodshot.with_alpha(CYAN, a)
+    let ink_w = bloodshot.with_alpha(WHITE, a)
+    bloodshot.draw_text_spec(mut v, mut stage, "hud_left", "BLOODSNAKE // STAGE 01", bloodshot.TextSpec {
+        x: GX, y: 46.0, size_pt: 13.0, face: ui.FACE_MONO, ink: ink_c
+    })
+    let score = score_at(t)
+    let label = "SCORE ${score}"
+    let w = bloodshot.text_w(label, 13.0, ui.FACE_MONO)
+    bloodshot.draw_text_spec(mut v, mut stage, "hud_score", label, bloodshot.TextSpec {
+        x: GX + GW - w - 4.0, y: 46.0, size_pt: 13.0, face: ui.FACE_MONO, ink: ink_w
+    })
+}
+
+priv fn draw_items(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    t: u64
+) {
+    for i in 0..3u64 {
+        let trig = ITEM_TIMES[i]
+        let (cx, cy) = cell_center(ITEM_COLS[i], ITEM_ROWS[i])
+        let appear = fade_in(t, ITEM_IN[i], 260_000_000)
+        let gone = vanish(t, trig, 180_000_000)
+        let a = appear * gone
+        if a > 0.004 {
+            let phase = bloodshot.secs(t) * 5.0 + i.to_f32() * 1.7
+            let pulse = 0.5 + 0.5 * std.f32.sin(phase)
+            let outer = 16.0 + 2.0 * pulse
+            let _ = bloodshot.draw_panel_spec(mut v, "item_${i}_o", ui.Rect.new(cx - outer * 0.5, cy - outer * 0.5, outer, outer), bloodshot.PanelSpec {
+                fill: bloodshot.with_alpha(MAGENTA, a)
+            })
+            let _ = bloodshot.draw_panel_spec(mut v, "item_${i}_i", ui.Rect.new(cx - 3.0, cy - 3.0, 6.0, 6.0), bloodshot.PanelSpec {
+                fill: bloodshot.with_alpha(WHITE, a)
+            })
+        }
+        // Pixel burst on pickup (independent of the item's own fade).
+        let bu = bloodshot.ramp(t, trig, 360_000_000)
+        if t >= trig && bu < 1.0 {
+            let be = bloodshot.ease_at(bloodshot.Ease.QuadOut, bu)
+            let fade = 0.88 * (1.0 - bu)
+            if fade > 0.004 {
+                for k in 0..8u64 {
+                    let ang = k.to_f32() * 0.7853982 + i.to_f32() * 0.5
+                    let rad = 12.0 + 30.0 * be
+                    let px = cx + std.f32.cos(ang) * rad
+                    let py = cy + std.f32.sin(ang) * rad
+                    let col: ui.Color = if k % 3u64 == 0u64 {
+                        CYAN
+                    } else if k % 3u64 == 1u64 {
+                        MAGENTA
+                    } else {
+                        WHITE
+                    }
+                    let _ = bloodshot.draw_panel_spec(mut v, "burst_${i}_$k", ui.Rect.new(px - 4.0, py - 4.0, 8.0, 8.0), bloodshot.PanelSpec {
+                        fill: bloodshot.with_alpha(col, fade)
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_rect(mut stage: bloodshot.Stage, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    if x1 <= x0 || y1 <= y0 { return }
+    stage.fill_polygon([
+        ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1)
+    ], ink, 1.0)
+}
+
+/// Exact band of cells along the route from arc `a` to `b` (cell units), expanded by `half` pt.
+priv fn paint_band(mut stage: bloodshot.Stage, a: f32, b: f32, half: f32, ink: ui.Color) {
+    if b <= a { return }
+    let acc: f32 = 0.0
+    for i in 0..(PATH_LEN - 1u64) {
+        let c0 = PATH_COLS[i]
+        let r0 = PATH_ROWS[i]
+        let c1 = PATH_COLS[i + 1u64]
+        let r1 = PATH_ROWS[i + 1u64]
+        let seg_len = (c1 - c0).abs() + (r1 - r0).abs()
+        let seg_lo: f32 = if i == 0u64 { -1000.0 } else { acc }
+        let seg_hi = acc + seg_len
+        let lo = std.num.max<f32>(a, seg_lo)
+        let hi = std.num.min<f32>(b, seg_hi)
+        if hi > lo + 0.0001 {
+            let (x0, y0) = route_point(lo)
+            let (x1, y1) = route_point(hi)
+            if (y1 - y0).abs() < 0.001 {
+                paint_rect(mut stage, std.num.min<f32>(x0, x1) - half, y0 - half, std.num.max<f32>(x0, x1) + half, y0 + half, ink)
+            } else {
+                paint_rect(mut stage, x0 - half, std.num.min<f32>(y0, y1) - half, x0 + half, std.num.max<f32>(y0, y1) + half, ink)
+            }
+        }
+        acc = acc + seg_len
+    }
+}
+
+priv fn draw_snake(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    t: u64
+) {
+    let head = snake_arc(t)
+    let flash: f32 = 0.0
+    let grow: f32 = 0.0
+    for i in 0..3u64 {
+        let f = bloodshot.flash(t, ITEM_TIMES[i], 230_000_000)
+        if f > flash { flash = f }
+        grow = grow + bloodshot.smoother(bloodshot.ramp(t, ITEM_TIMES[i], GROW_NS))
+    }
+    let length = HEAD_BASE_LEN + grow
+    let xu = bloodshot.ramp(t, T_EXIT, 550_000_000)
+    let ex = bloodshot.smoother(xu)
+    let op = 1.0 - ex
+    if op <= 0.004 { return }
+    let ex_out = bloodshot.ease_at(bloodshot.Ease.QuadOut, xu)
+    let thickness = 32.0 * (1.0 + 0.70 * ex_out)
+    let half = thickness * 0.5
+    let tail_s = head - (length - 1.0)
+    let body_base = bloodshot.mix_color(CYAN, WHITE, flash * 0.70)
+    let body_ink = bloodshot.mix_color(body_base, MAGENTA, ex_out)
+    let head_ink = bloodshot.mix_color(WHITE, MAGENTA, ex_out)
+    let eye_ink = bloodshot.mix_color(MAGENTA, WHITE, ex_out)
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: op })
+    paint_band(mut stage, tail_s, head, half, body_ink)
+    let (hx0, hy0) = route_point(head)
+    paint_rect(mut stage, hx0 - half, hy0 - half, hx0 + half, hy0 + half, head_ink)
+    let (dx, dy) = route_heading(head)
+    let scale = thickness / 32.0
+    let fwd = 8.0 * scale
+    let lat = 8.0 * scale
+    let es = 4.0 * scale
+    let e0x = hx0 + dx * fwd - dy * lat
+    let e0y = hy0 + dy * fwd + dx * lat
+    let e1x = hx0 + dx * fwd + dy * lat
+    let e1y = hy0 + dy * fwd - dx * lat
+    paint_rect(mut stage, e0x - es * 0.5, e0y - es * 0.5, e0x + es * 0.5, e0y + es * 0.5, eye_ink)
+    paint_rect(mut stage, e1x - es * 0.5, e1y - es * 0.5, e1x + es * 0.5, e1y + es * 0.5, eye_ink)
+    stage.layer_end(v)
+}
+
+priv fn draw_card(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    t: u64,
+    settings: Settings
+) {
+    // Final frame border.
+    let fa = 0.45 * fade_in(t, 11_200_000_000, 450_000_000)
+    if fa > 0.004 {
+        let c = bloodshot.with_alpha(CYAN, fa)
+        let _ = bloodshot.draw_panel_spec(mut v, "cf_t", ui.Rect.new(24.0, 24.0, 912.0, 1.5), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "cf_b", ui.Rect.new(24.0, 514.5, 912.0, 1.5), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "cf_l", ui.Rect.new(24.0, 24.0, 1.5, 492.0), bloodshot.PanelSpec { fill: c })
+        let _ = bloodshot.draw_panel_spec(mut v, "cf_r", ui.Rect.new(934.5, 24.0, 1.5, 492.0), bloodshot.PanelSpec { fill: c })
+    }
+
+    // Magenta rule grows from the center under the title.
+    let rule_e = bloodshot.ease_at(bloodshot.Ease.QuadOut, bloodshot.ramp(t, T_RULE, 850_000_000))
+    let rule_w = 8.0 + 700.0 * rule_e
+    let rule_a = fade_in(t, T_RULE, 220_000_000)
+    if rule_a > 0.004 && rule_w > 0.5 {
+        let r = ui.Rect.new(480.0 - rule_w * 0.5, 276.0, rule_w, 6.0)
+        let _ = bloodshot.draw_panel_spec(mut v, "title_rule", r, bloodshot.PanelSpec { fill: bloodshot.with_alpha(MAGENTA, rule_a) })
+    }
+
+    // Title layer: pixel word, hard magenta drop shadow, snap entrance around its center.
+    let title_op = fade_in(t, T_TITLE, 320_000_000)
+    if title_op > 0.004 {
+        let snap = bloodshot.snap_window(t, T_TITLE, 550_000_000)
+        let sc = 0.86 + 0.14 * snap
+        let ty = 16.0 * (1.0 - snap)
+        let xf = bloodshot.gpu.LayerTransform {
+            anchor_x: TITLE_CX, anchor_y: TITLE_CY
+            sx: sc, sy: sc, ty: ty, opacity: title_op
+        }
+        stage.layer_begin(v, xf)
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: 0.0
+            spread_px: 0.0
+            dx_px: settings.shadow_px
+            dy_px: settings.shadow_px
+            tint: MAGENTA
+        }))
+        pixel_word(mut v, WHITE)
+        stage.layer_end(v)
+    }
+
+    // Subtitle rises gently into its rest position.
+    let sub_op = fade_in(t, 11_250_000_000, 400_000_000)
+    if sub_op > 0.004 {
+        let s_snap = bloodshot.snap_window(t, 11_250_000_000, 450_000_000)
+        let sub_y = 326.0 + 10.0 * (1.0 - s_snap)
+        let sub_text = "Built with Blood"
+        let sub_w = bloodshot.text_w(sub_text, 28.0, ui.FACE_SEMIBOLD)
+        let xf = bloodshot.gpu.LayerTransform {
+            anchor_x: 480.0, anchor_y: 343.0
+            ty: sub_y - 326.0, opacity: sub_op
+        }
+        stage.layer_begin(v, xf)
+        bloodshot.draw_text_spec(mut v, mut stage, "card_sub", sub_text, bloodshot.TextSpec {
+            x: 480.0 - sub_w * 0.5, y: 326.0, size_pt: 28.0, face: ui.FACE_SEMIBOLD, ink: WHITE
+        })
+        stage.layer_end(v)
+    }
+
+    // URL fades in below the subtitle.
+    let url_op = fade_in(t, 11_550_000_000, 350_000_000)
+    if url_op > 0.004 {
+        let url = "ignateff.github.io/BloodSnake"
+        let url_w = bloodshot.text_w(url, 17.0, ui.FACE_MONO)
+        let u_snap = bloodshot.snap_window(t, 11_550_000_000, 400_000_000)
+        let xf = bloodshot.gpu.LayerTransform {
+            anchor_x: 480.0, anchor_y: 396.0
+            ty: 6.0 * (1.0 - u_snap), opacity: url_op
+        }
+        stage.layer_begin(v, xf)
+        bloodshot.draw_text_spec(mut v, mut stage, "card_url", url, bloodshot.TextSpec {
+            x: 480.0 - url_w * 0.5, y: 388.0, size_pt: 17.0, face: ui.FACE_MONO, ink: CYAN
+        })
+        stage.layer_end(v)
+    }
+}
+
+/// Short rising chip pickup during the first 0.7 s before the main loop enters.
+priv fn chip_intro() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(MUSIC_BPM), audio.Key.d_minor(), 670_000_000)
+    sc.chip(audio.ChipWave.Pulse, audio.ChipDuty.Duty12, 1u32, 1u32,
+        "13589...........", "89999...........", 5)
+    sc.chip(audio.ChipWave.Triangle, audio.ChipDuty.Duty50, 1u32, 1u32,
+        "1.5.8.5.1.5.8.5.", "9.8.9.8.9.8.9.8.", 3)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+/// Four-bar D-minor chiptune loop: pulse lead plus 4-bit triangle bass.
+priv fn chip_music() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(MUSIC_BPM), audio.Key.d_minor(), MUSIC_NS)
+    sc.chip(audio.ChipWave.Pulse, audio.ChipDuty.Duty25, 1u32, 4u32,
+        "5.5.8.7.5.3.5.2.1.3.5.7.8.7.5.3.6.6.9.8.6.4.6.3.1.3.5.8.7.5.3.1.",
+        "9.7.9.6.8.7.8.6.", 5)
+    sc.chip(audio.ChipWave.Triangle, audio.ChipDuty.Duty50, 1u32, 4u32,
+        "1.1.5.1.1.1.5.1.6.6.3.6.6.6.3.6.7.7.4.7.7.7.4.7.1.1.5.1.1.1.5.1.",
+        "8.6.8.7.8.6.8.6.", 2)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+/// Rising D-minor chip arpeggio for the title entrance.
+priv fn chip_title() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(MUSIC_BPM), audio.Key.d_minor(), TITLE_STING_NS)
+    sc.chip(audio.ChipWave.Pulse, audio.ChipDuty.Duty25, 1u32, 1u32,
+        "1.3.5.8~........", "8.8.9.9.........", 6)
+    sc.chip(audio.ChipWave.Triangle, audio.ChipDuty.Duty50, 1u32, 1u32,
+        "1~..............", "9...............", 3)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+/// Soft D-minor closing arpeggio for the final card.
+priv fn chip_final() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(MUSIC_BPM), audio.Key.d_minor(), FINAL_STING_NS)
+    sc.chip(audio.ChipWave.Pulse, audio.ChipDuty.Duty25, 1u32, 1u32,
+        "1~5~8~..........", "8.8.8...........", 5)
+    sc.chip(audio.ChipWave.Triangle, audio.ChipDuty.Duty50, 1u32, 1u32,
+        "1~~~............", "9...............", 3)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+/// Synthesized retro SFX on the foley bus: grid blips, cell ticks, pickup chirps, transition and title.
+priv fn build_foley() -> audio.sfx.Track {
+    let tr = audio.sfx.Track.new(DURATION_NS, 48000u32)
+
+    // Grid border and lines appear: seven ascending blips sweeping left to right.
+    let grid_f: [f64; 7] = [587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1396.91]
+    for i in 0..7u64 {
+        let t = 170_000_000u64 + i * 115_000_000u64
+        let pan = -0.45 + i.to_f32() * 0.15
+        let f = grid_f[i]
+        tr.glide_tone(t, 75.0, f * 0.75, f, pan, pan, 0.075)
+    }
+
+    // HUD fades in.
+    tr.chime(820_000_000, 1760.0, 150.0, 0.35, -0.2, 0.055)
+    tr.chime(920_000_000, 2217.46, 200.0, 0.30, 0.15, 0.045)
+
+    // Items materialize.
+    let item_f: [f64; 3] = [1174.66, 1396.91, 1567.98]
+    let item_pan: [f32; 3] = [-0.35, 0.5, 0.7]
+    for i in 0..3u64 {
+        tr.chime(ITEM_IN[i] + 50_000_000u64, item_f[i], 150.0, 0.45, item_pan[i], 0.05)
+    }
+
+    // Cell ticks, panned with the head across the board, aligned to the 130 ms grid.
+    for k in 5..62u64 {
+        let t = T_START + k * TICK_NS
+        let (x, _y) = route_point(k.to_f32())
+        let pan = std.num.clamp<f32>((x - 480.0) / 480.0 * 0.6, -0.6, 0.6)
+        let f: f64 = if k % 2u64 == 0u64 { 1850.0 } else { 2090.0 }
+        tr.tap(t, f, 0.55, 24.0, 0.18, pan, 0.04)
+    }
+
+    // Pickup chirps, score pings and tail-growth blips.
+    let base_f: [f64; 3] = [587.33, 783.99, 987.77]
+    for i in 0..3u64 {
+        let trig = ITEM_TIMES[i]
+        let pan = item_pan[i]
+        let b = base_f[i]
+        tr.glide_tone(trig, 190.0, b, b * 2.0, pan, pan, 0.14)
+        tr.chime(trig, b * 2.0, 140.0, 0.50, pan, 0.075)
+        tr.chime(trig + 65_000_000u64, b * 2.5, 150.0, 0.45, pan, 0.06)
+        tr.brush(trig, 70.0, 3600.0, pan, 0.07)
+        tr.tap(trig, b * 3.0, 0.7, 55.0, 0.2, pan, 0.07)
+        tr.glide_tone(trig + 180_000_000u64, 120.0, b * 0.5, b * 0.75, pan, pan, 0.05)
+    }
+
+    // Grid dissolve and snake exit burst.
+    tr.sweep(9_000_000_000, 520.0, 5200.0, 260.0, 1.8, -0.65, 0.65, 0.20)
+    tr.sub_lock(9_020_000_000, 130.0, 45.0, 420.0, 0.24)
+    tr.glide_tone(9_080_000_000, 460.0, 440.0, 110.0, 0.4, -0.4, 0.09)
+
+    // Riser and impact on the title entrance.
+    tr.add_anticipation_riser(TITLE_S, 0.36, -22.0)
+    tr.add_cinema_impact(TITLE_S, 1.0, -11.0)
+    tr.chime(9_850_000_000, 587.33, 650.0, 0.30, 0.0, 0.055)
+
+    tr
+}
+
+/// Mixes chiptune music and foley, masters once to BS.1770-4 (-16.5 LUFS, -1.6 dBTP), and writes the WAV.
+priv fn write_soundtrack(path: str) -> () needs { std.sys.Fs } fails { bloodshot.Error } {
+    let mix = bloodshot.MixGraph.new(DURATION_NS, 48000u32)
+    let intro = chip_intro()
+    mix.add_music(intro, 30_000_000, 0u64, 670_000_000, -9.0)
+    let music = chip_music()
+    mix.add_music(music, T_START, 0u64, MUSIC_PLAY_NS, -5.0)
+    let title = chip_title()
+    mix.add_music(title, T_TITLE, 0u64, TITLE_STING_NS, -6.0)
+    let final = chip_final()
+    mix.add_music(final, T_CARD, 0u64, FINAL_STING_NS, -6.0)
+    mix.foley = build_foley()
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(path, bounced.buffer)?
+}
+
+impl bloodshot.Painter for Settings {
+    fn draw(r: Settings, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(BLACK) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            draw_grid(mut v, t, r.grid_gain)
+            draw_hud(mut v, mut stage, t)
+            draw_items(mut v, t)
+            draw_snake(mut v, mut stage, t)
+            draw_card(mut v, mut stage, t, r)
+        }
+    }
+}
+
+priv fn film(settings: Settings, wav: str) -> bloodshot.Scene<Settings> needs { std.sys.Fs } fails { bloodshot.Error } {
+    write_soundtrack(wav)?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Grid")
+    seq.seek(T_START)
+    let _ = seq.beat("Enter")
+    seq.seek(PICK1_NS)
+    let _ = seq.beat("Collect")
+    seq.seek(T_TITLE)
+    let _ = seq.beat("Title")
+    seq.seek(T_CARD)
+    let _ = seq.beat("Card")
+    seq.seek(DURATION_NS)
+    bloodshot.Scene<Settings> {
+        title: "BloodSnake Trailer"
+        duration_ns: DURATION_NS
+        rig: settings
+        spec: bloodshot.CanvasSpec.hd1080p60()
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav)]
+    }
+}
+
+/// Run BloodSnake Trailer with explicit film CLI arguments.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { e => return cli.report(e) }
+    try {
+        params.apply_cli_overrides()?
+        let settings = controls(mut params)?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(film(settings, "target/bloodsnake_trailer.wav")?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("BloodSnake Trailer: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
